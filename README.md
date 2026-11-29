@@ -12,14 +12,41 @@ quartiers, et quel est l'impact de la météo sur la disponibilité ?
 
 ```mermaid
 flowchart LR
-    A[API Vélib' GBFS] --> C[Job d'ingestion<br/>Python · Docker]
-    B[API Open-Meteo] --> C
-    C -->|JSON compressé en gzip<br/>partitionné par date| D[(Stockage objet<br/>RustFS · API S3)]
-    D --> E[DuckDB<br/>exploration]
-```
+    subgraph sources["Sources (API publiques)"]
+        gbfs["Vélib' GBFS<br/>station_status<br/>station_information"]
+        meteo["Open-Meteo<br/>météo horaire"]
+    end
 
-Un job d'ingestion tourne toutes les 10 minutes. Il appelle deux API publiques et enregistre
-leurs réponses brutes, sans les modifier et compressées, dans un stockage objet compatible S3.
+    subgraph orchestration["Apache Airflow 3"]
+        dag_ing["DAG velib_ingestion<br/>toutes les 15 min"]
+        dag_tr["DAG velib_transformation<br/>toutes les heures"]
+    end
+
+    subgraph lake["Stockage objet (RustFS, compatible S3)"]
+        raw["velib-raw<br/>JSON gzip partitionné par date"]
+    end
+
+    subgraph warehouse["Warehouse DuckDB"]
+        rawdb["schéma raw"]
+        dbt["dbt<br/>staging → intermediate → marts<br/>modèle en étoile + SCD2"]
+    end
+
+    subgraph serving["Serving (PostgreSQL)"]
+        pg["schéma analytics<br/>rôle en lecture seule"]
+    end
+
+    bi["Metabase<br/>dashboards"]
+
+    gbfs --> raw
+    meteo --> raw
+    raw --> rawdb
+    rawdb --> dbt
+    dbt --> pg
+    pg --> bi
+
+    dag_ing -. "ingest + load" .-> raw
+    dag_tr -. "freshness, build, publish" .-> dbt
+```
 
 ## Sources de données
 
@@ -186,17 +213,6 @@ erDiagram
     }
 ```
 
-**Grain du fait** : une ligne par station et par instantané (environ toutes les 30 minutes, soit environ 73 000 lignes par jour).
-
-### Choix de modélisation
-
-- **Tout en UTC, heure de Paris seulement dans `dim_time`.** L'UTC ne change pas d'heure, donc aucune clé n'est en double ni manquante. Le comportement des usagers suit l'heure locale : les créneaux (`morning_peak`, `evening_peak`…) sont donc calculés en Europe/Paris. Les jours de changement d'heure ont bien 23 ou 25 heures.
-- **Stations historisées en SCD de type 2** avec un snapshot dbt (stratégie `check` sur les seuls attributs métier). Le fait est joint à la version valide au moment de l'observation, sur un intervalle semi-ouvert `valid_from <= t < valid_to`. La première version couvre toute la période d'observation passée.
-- **Le staging garde toutes les versions**, le dédoublonnage se fait dans l'intermediate : on peut toujours retrouver d'où vient une valeur.
-- **Les stations atypiques sont marquées, jamais filtrées** (capacité nulle, codes spéciaux en 6xxxx, capacité supérieure à un seuil paramétrable). La règle est écrite une seule fois, dans une macro.
-- **Les codes météo WMO sont dans un seed** testé : un code inconnu fait échouer le build.
-- **Le fait est une table reconstruite, pas un modèle incrémental** : avec ce volume, DuckDB la reconstruit en quelques secondes. Le passage en incrémental est prévu quand le temps de build le justifiera.
-
 ### Qualité des données
 
 `<N>` tests au total, lancés par `dbt build` :
@@ -220,12 +236,59 @@ dbt build                # models + tests
 dbt docs generate && dbt docs serve --host 127.0.0.1 --port 8080
 ```
 
-![Lignage dbt](docs/images/dbt_lineage.png)
+## Orchestration (Airflow)
+
+Le pipeline est orchestré par **Apache Airflow 3.3** (LocalExecutor), dans Docker Compose (profil `orchestration`).
+
+| DAG | Planification | Tâches |
+|---|---|---|
+| `velib_ingestion` | `*/15 * * * *` | pour chaque source : `ingest_<source> >> load_<source>` |
+| `velib_transformation` | `7 * * * *` | `dbt_source_freshness >> dbt_build >> publish_marts` |
+
+## Couche de serving (PostgreSQL)
+
+Metabase ne lit pas directement DuckDB, pour deux raisons :
+1. DuckDB verrouille le fichier pendant qu'Airflow écrit dedans ;
+2. l'image officielle de Metabase n'embarque pas de driver DuckDB.
+
+Après un `dbt build` réussi, la tâche `publish_marts` (package `serving`) recopie les tables de `marts` dans le schéma `analytics` d'une base PostgreSQL dédiée, **en une seule transaction**.
+
+Rôles PostgreSQL (principe du moindre privilège) :
+- `analytics_writer` : propriétaire du schéma `analytics`, utilisé par `publish_marts` ;
+- `metabase_reader` : lecture seule sur `analytics`, utilisé par Metabase pour lire les données ;
+- `metabase` : propriétaire de la base applicative de Metabase.
+
+## Visualisation (Metabase)
+
+Le dashboard « Vélib' — Disponibilité des stations » a deux onglets :
+
+**Temps réel** : stations en service, part des stations vides et pleines, vélos disponibles, part de vélos électriques, cartes des stations vides et pleines.
+
+![Dashboard temps réel](docs/images/dashboard_realtime.png)
+
+**Analyse** : profil horaire semaine / week-end, tableau croisé heure × jour, stations le plus souvent vides, effet de la pluie.
+
+![Dashboard analyse](docs/images/dashboard_analysis.png)
+
+## Lancer le projet
+
+```bash
+cp .env.example .env        # puis renseigner les mots de passe et les clés
+docker compose --profile orchestration --profile bi up -d --build
+```
+
+| Service | URL |
+|---|---|
+| Airflow | http://localhost:8081 |
+| Metabase | http://localhost:3000 |
+| Documentation dbt | http://localhost:8080 (`dbt docs serve --port 8080`) |
+
+Tous les ports sont liés à `127.0.0.1` : les services ne sont pas exposés sur le réseau. L'ensemble consomme environ 2,5 Go de RAM.
 
 
 ## Feuille de route
 
 - [x] **Semaine 1** — Ingestion, stockage brut, Docker, exploration avec DuckDB
 - [x] **Semaine 2** — Modèles dbt (staging / intermediate / marts), schéma en étoile, tests, documentation
-- [ ] **Semaine 3** — DAGs Airflow (à la place de l'ordonnanceur provisoire), dashboard Metabase
+- [x] **Semaine 3** — DAGs Airflow (à la place de l'ordonnanceur provisoire), dashboard Metabase
 - [ ] **Semaine 4** — CI avec GitHub Actions, migration cloud, Terraform
