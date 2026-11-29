@@ -192,6 +192,35 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # Metabese
+  metabase:
+    image: metabase/metabase:v0.63.17   # pin the latest stable v0.63.x from Docker Hub
+    profiles: ["bi"]
+    environment:
+      # Application database (Metabase's own metadata: questions, dashboards, users)
+      MB_DB_TYPE: postgres
+      MB_DB_HOST: analytics-postgres
+      MB_DB_PORT: "5432"
+      MB_DB_DBNAME: metabase
+      MB_DB_USER: metabase
+      MB_DB_PASS: ${METABASE_DB_PASSWORD:?missing}
+      # Encrypts stored connection credentials (metabase_reader's password)
+      MB_ENCRYPTION_SECRET_KEY: ${MB_ENCRYPTION_SECRET_KEY:?missing}
+      MB_ANON_TRACKING_ENABLED: "false"
+      JAVA_OPTS: "-Xmx1g"
+    ports:
+      - "127.0.0.1:${MB_HOST_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "-s", "http://localhost:3000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    depends_on:
+      analytics-postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
 volumes:
   object-storage-data:
   airflow-postgres-data:
