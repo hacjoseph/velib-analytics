@@ -72,7 +72,7 @@ Exemple : `raw/velib/station_status/dt=2026-11-24/station_status_20261124T154500
 |---|---|---|
 | Ingestion | Python, `requests`, `boto3` | Simple, typé et testable |
 | Packaging | Docker, Docker Compose | Le même environnement partout |
-| Stockage brut | RustFS (compatible S3) | Remplace AWS S3 en local ; MinIO ne publie plus d'images Docker |
+| Stockage brut | RustFS (compatible S3) | Remplace AWS S3 en local|
 | Exploration | DuckDB | Interroge directement le JSON compressé sur S3 |
 
 ## Démarrage
@@ -100,18 +100,48 @@ python -m ingestion.main                    # écrit dans ./data/raw (STORAGE_BA
 
 ```
 velib-analytics/
-├── ingestion/
-│   ├── main.py          # point d'entrée : lance chaque source, renvoie le code de sortie
-│   ├── sources.py       # catalogue des API et de leurs règles de validation
-│   ├── storage.py       # interface Storage : disque local ou S3
-│   └── common.py        # session HTTP avec retries, logs, noms des objets
-├── explore_api.py       # première exploration de l'API Vélib'
-├── explore_weather.py   # première exploration de l'API Open-Meteo
-├── explore_duckdb.py    # exploration SQL des fichiers bruts sur S3
-├── Dockerfile
-├── docker-compose.yml
+├── ingestion/                  # collecte des API → stockage brut S3
+│   ├── main.py                 # point d'entrée : lance chaque source, renvoie le code de sortie
+│   ├── sources.py              # catalogue des API et de leurs règles de validation
+│   ├── storage.py              # interface Storage : disque local ou S3
+│   └── common.py               # session HTTP avec retries, logs, noms des objets
+├── loading/                    # chargement incrémental et idempotent dans DuckDB (schéma raw)
+│   └── main.py
+├── transform/                  # projet dbt velib_analytics
+│   ├── dbt_project.yml
+│   ├── profiles.yml            # versionné : chemin et limites lus dans les variables d'environnement
+│   ├── packages.yml            # dbt_utils
+│   ├── requirements.txt
+│   ├── models/
+│   │   ├── staging/            # une source = un modèle : nettoyer, typer, renommer
+│   │   ├── intermediate/       # logique métier réutilisable (dédoublonnage, fill_rate, état)
+│   │   └── marts/              # modèle en étoile : fct_station_availability + 3 dimensions
+│   ├── snapshots/              # snap_velib__stations (SCD2)
+│   ├── seeds/                  # wmo_weather_codes.csv
+│   ├── macros/                 # snapshot_at depuis le nom de fichier, règle « station atypique »
+│   └── tests/                  # tests singuliers (versions SCD2 sans chevauchement)
+├── serving/                    # publication des marts dans Postgres (Write-Audit-Publish)
+│   ├── main.py
+│   └── postgres-init/
+│       └── 01-init.sh          # base analytics, rôles writer / reader / metabase
+├── orchestration/              # Apache Airflow 3
+│   ├── Dockerfile              # image Airflow + venv isolé du pipeline
+│   └── dags/
+│       ├── .airflowignore
+│       ├── velib_ingestion.py        # (?) toutes les 15 min
+│       ├── velib_transformation.py   # (?) toutes les heures
+│       └── common/
+│           └── pipeline.py     # lance python -m … et traduit les codes de sortie
+├── docs/
+│   └── images/                 # captures du dashboard Metabase
+├── explore_api.py              # explorations de la semaine 1
+├── explore_weather.py
+├── explore_duckdb.py
+├── Dockerfile                  # image d'ingestion et de chargement
+├── docker-compose.yml          # 7 services, profils jobs / orchestration / bi
 ├── requirements.txt
-└── .env.example
+├── .env.example                # toutes les variables, sans valeur réelle
+└── README.md
 ```
 
 ## Transformation (dbt)
